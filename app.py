@@ -8,6 +8,72 @@ from PIL import Image, ImageOps
 
 
 APP_DIR = Path(__file__).resolve().parent
+LEAF_PROMPTS = (
+    "a close-up photo of a plant leaf with visible veins",
+    "a photo of a healthy plant leaf",
+    "a close-up photo of a diseased plant leaf with spots",
+    "a photo of a single green or yellow leaf isolated on a plain background",
+    "a close-up photo of leaves growing on a garden plant",
+)
+OTHER_PROMPTS = (
+    "a selfie photo of a person",
+    "a close-up portrait of a human face",
+    "a photo of a hand or part of a person's body",
+    "a photo of an animal or a pet",
+    "a photo of an object indoors",
+    "a photo of a room or furniture",
+    "a photo of a vehicle or a building",
+    "a photo of food or fruit",
+    "a photo of a flower close up",
+    "a photo of an outdoor landscape",
+    "a photo of grass or a lawn",
+    "a screenshot, text document, or graphic pattern",
+    "a blurry photo with no clear subject",
+)
+
+
+@st.cache_resource(show_spinner=False)
+def load_leaf_check():
+    from huggingface_hub import hf_hub_download
+    from onnxruntime import InferenceSession, SessionOptions
+    from tokenizers import Tokenizer
+
+    repo = "Xenova/mobileclip_s0"
+    revision = "20c6e4f26ad3f7f7e9cde13c4f9bb54852dd42c6"
+    tokenizer = Tokenizer.from_file(hf_hub_download(repo, "tokenizer.json", revision=revision))
+    tokenizer.enable_padding(length=77, pad_id=0, pad_token="!")
+    encoded = tokenizer.encode_batch(list(LEAF_PROMPTS + OTHER_PROMPTS))
+
+    options = SessionOptions()
+    options.intra_op_num_threads = 1
+    options.inter_op_num_threads = 1
+    options.enable_cpu_mem_arena = False
+
+    text_weights = hf_hub_download(repo, "onnx/text_model_quantized.onnx", revision=revision)
+    text = InferenceSession(text_weights, sess_options=options, providers=["CPUExecutionProvider"])
+    token_ids = np.asarray([item.ids for item in encoded], dtype=np.int64)
+    inputs = {
+        "input_ids": token_ids,
+        "attention_mask": np.asarray([item.attention_mask for item in encoded], dtype=np.int64),
+        "position_ids": np.broadcast_to(np.arange(77, dtype=np.int64), token_ids.shape),
+    }
+    embeddings = text.run(["text_embeds"], {item.name: inputs[item.name] for item in text.get_inputs()})[0]
+    embeddings /= np.linalg.norm(embeddings, axis=1, keepdims=True)
+    del text
+
+    vision_weights = hf_hub_download(repo, "onnx/vision_model.onnx", revision=revision)
+    vision = InferenceSession(vision_weights, sess_options=options, providers=["CPUExecutionProvider"])
+    return vision, embeddings
+
+
+def looks_like_leaf(photo, vision, embeddings):
+    crop = ImageOps.fit(photo, (256, 256), method=Image.Resampling.BILINEAR)
+    pixels = np.asarray(crop, dtype=np.float32).transpose(2, 0, 1)[None, ...] / 255.0
+    vector = vision.run(["image_embeds"], {"pixel_values": pixels})[0][0]
+    scores = embeddings @ (vector / np.linalg.norm(vector))
+    leaf_score = float(scores[:len(LEAF_PROMPTS)].max())
+    other_score = float(scores[len(LEAF_PROMPTS):].max())
+    return leaf_score >= 0.16 and leaf_score - other_score >= 0.015
 
 
 @st.cache_resource
@@ -79,6 +145,16 @@ st.image(preview, caption="صورة الورقة")
 
 if st.button("افحص الصورة", type="primary", width="stretch"):
     with st.spinner("عم نفحص الصورة…"):
+        try:
+            is_leaf = looks_like_leaf(photo, *load_leaf_check())
+        except Exception:
+            st.error("تعذّر تشغيل فحص الورقة. جرّب مرة ثانية بعد شوي.")
+            st.stop()
+
+        if not is_leaf:
+            st.warning("ارفع صورة ورقة نبات")
+            st.stop()
+
         labels = json.loads((APP_DIR / "classes_ar.json").read_text(encoding="utf-8"))
         matches = classify(photo, load_model(), labels)
 
