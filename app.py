@@ -1,4 +1,5 @@
 import json
+import logging
 from html import escape
 from pathlib import Path
 
@@ -148,6 +149,7 @@ if st.button("افحص الصورة", type="primary", width="stretch"):
         try:
             is_leaf = looks_like_leaf(photo, *load_leaf_check())
         except Exception:
+            logging.exception("Leaf verification failed")
             st.error("تعذّر تشغيل فحص الورقة. جرّب مرة ثانية بعد شوي.")
             st.stop()
 
